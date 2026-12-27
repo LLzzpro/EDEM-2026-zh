@@ -1,0 +1,13 @@
+/dist/
+/build/
+/logs/
+**/__pycache__/
+*.pyc
+*.pdb
+*.lib
+*.exp
+tools/zig/
+tools/node*/
+*.user
+*.suo
+Thumbs.db
