@@ -637,6 +637,28 @@ static bool build_tmp_qs(const void* qs, void* tmp_out, char* src_out, int src_c
 static Set1Fn g_orig_s1[64] = {0};
 static Set3Fn g_orig_s3[16] = {0};
 
+static bool is_chart_type_tab_string(const char* b) {
+    if (!b) return false;
+    return strcmp(b, "Histogram") == 0 || strcmp(b, "Line") == 0 || strcmp(b, "Scatter") == 0 ||
+           strcmp(b, "Pie") == 0 || strcmp(b, "Frequency Spectra") == 0 || strcmp(b, "Spectra") == 0;
+}
+
+static bool qs_is_protected_tab_label(const void* qs) {
+    if (!qs || !p_qs_size || !p_qs_utf16) return false;
+    long long ulen = p_qs_size(qs);
+    if (ulen < 3 || ulen > 40) return false;
+    const unsigned short* u16 = p_qs_utf16(qs);
+    if (!u16) return false;
+    // ASCII-only check (English source labels)
+    char a[64];
+    for (long long i = 0; i < ulen; ++i) {
+        if (u16[i] > 127) return false;
+        a[i] = (char)u16[i];
+    }
+    a[ulen] = '\0';
+    return is_chart_type_tab_string(a);
+}
+
 static void setter_common_ex(Set1Fn orig, void* self, const void* qs, uintptr_t ra, bool is_item_text) {
     if (is_item_text ? !(g_channels & 8) : !(g_channels & 2)) { orig(self, qs); return; }
     InterlockedIncrement(&g_set_calls);
@@ -659,6 +681,7 @@ static void setter_common_ex(Set1Fn orig, void* self, const void* qs, uintptr_t 
 
 static void item_common_ex(Set3Fn orig, void* self, int col, const void* qs, uintptr_t ra, bool is_item_text) {
     if (is_item_text ? !(g_channels & 8) : !(g_channels & 2)) { orig(self, col, qs); return; }
+    if (qs_is_protected_tab_label(qs)) { orig(self, col, qs); return; }
     InterlockedIncrement(&g_set_calls);
     alignas(16) unsigned char tmp[64];
     if (build_tmp_qs(qs, tmp, nullptr, 0)) {
@@ -785,6 +808,7 @@ static void* MSABI __attribute__((noinline)) ex8_addtoolbar_qs(void* self, const
     return r;
 }
 static int MSABI __attribute__((noinline)) ex9_addtab_w_qs(void* self, void* w, const void* qs) {
+    if (qs_is_protected_tab_label(qs)) return ((AddTabW_QS_Fn)g_orig_ex[9])(self, w, qs);
     alignas(16) unsigned char tmp[64];
     InterlockedIncrement(&g_set_calls);
     bool hit = build_tmp_qs(qs, tmp, nullptr, 0);
@@ -793,6 +817,7 @@ static int MSABI __attribute__((noinline)) ex9_addtab_w_qs(void* self, void* w, 
     return r;
 }
 static int MSABI __attribute__((noinline)) ex10_addtab_w_icon_qs(void* self, void* w, void* icon, const void* qs) {
+    if (qs_is_protected_tab_label(qs)) return ((AddTabW_Icon_QS_Fn)g_orig_ex[10])(self, w, icon, qs);
     alignas(16) unsigned char tmp[64];
     InterlockedIncrement(&g_set_calls);
     bool hit = build_tmp_qs(qs, tmp, nullptr, 0);

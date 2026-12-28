@@ -1,7 +1,13 @@
 ================================================================
-  EDEM 2026 Chinese UI Localization Pack v1.1.0 - Quick Start (English)
+  EDEM 2026 Chinese UI Localization Pack v1.1.1 - Quick Start (English)
   Unofficial, non-invasive add-on. Never modifies EDEM itself.
 ================================================================
+
+2a. Hotfix in v1.1.1
+   - Fixed Analyst chart-type tabs (Line / Scatter / Pie / Histogram) not switching in Chinese mode:
+     EDEM switches those specific tabs by matching tab text, so these five labels are kept in English:
+     Histogram, Line, Scatter, Pie, Frequency Spectra. (Note: Frequency Spectra requires multi-timestep
+     simulation data and does not open in pure English either when insufficient timesteps exist.)
 
 1. Quick Start
    - Double-click EDEM-ZH-Launcher.exe to launch EDEM with a Chinese UI.
@@ -42,7 +48,7 @@
 
 4. Intentionally Kept in English (Scope Boundaries)
    - Model tree node labels (Creator/Analyst model trees): linked to internal object names.
-   - Options dialog left-hand category tree and dropdown list options.
+   - Options dialog left-hand category tree, dropdown list options, and the 5 Analyst chart-type tabs (Histogram, Line, Scatter, Pie, Frequency Spectra).
    - OpenGL viewport HUD text (e.g. "Time: 0 s"), product/physics model names, unit symbols.
    - Embedded web-based Data Browser / Solve Report HTML page body text.
 
