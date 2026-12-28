@@ -48,6 +48,8 @@ def main():
     (DIST / "qt-qm").mkdir(parents=True)
     (DIST / "logs").mkdir(parents=True)
 
+    print("[0/3] 生成动态模板匹配表 src/patterns.inc...")
+    subprocess.run([sys.executable, str(REPO_ROOT / "tools" / "gen_patterns.py")], check=True, env=env)
     print("[1/3] 编译 Hook DLL 与启动器...")
     subprocess.run([zig, "c++", "-target", "x86_64-windows-gnu", "-std=c++17", "-O2", "-shared",
                     "-fno-exceptions", "-fno-rtti", "-o", str(DIST / "edem_zh_hook.dll"),

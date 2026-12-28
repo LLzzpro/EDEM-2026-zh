@@ -230,6 +230,96 @@ static const char* lookup_ctx(const uint8_t* base, const char* ctx, const char* 
     return lookup_in_table(base, cslots, hdr->ctx_cap, buf, total);
 }
 
+static const char* lookup_safe_table(const uint8_t* base, const char* key, size_t key_len) {
+    if (!base) return nullptr;
+    const DictHeader* hdr = (const DictHeader*)base;
+    if (memcmp(hdr->magic, "EDEMZH01", 8) != 0) return nullptr;
+    size_t slots_off = 32 + (size_t)(hdr->global_cap + hdr->ctx_cap) * 16;
+    if (hdr->pool_off <= slots_off) return nullptr;
+    uint32_t cap = (uint32_t)((hdr->pool_off - slots_off) / 16);
+    if (cap == 0 || cap > 1048576) return nullptr;
+    const DictSlot* slots = (const DictSlot*)(base + slots_off);
+    return lookup_in_table(base, slots, cap, key, key_len);
+}
+
+struct PatternEntry { const char* src; const char* zh; const char* lit0; int lit0_len; };
+#include "patterns.inc"
+
+static bool match_one_pattern(const PatternEntry& pe, const char* src, size_t sl, const char* caps[10], size_t cap_lens[10]) {
+    const char* p = pe.src;
+    const char* s = src;
+    const char* end = src + sl;
+    bool setf[10] = {false};
+    for (int i = 0; i < 10; ++i) { caps[i] = nullptr; cap_lens[i] = 0; }
+
+    while (*p && !(p[0] == '%' && p[1] >= '1' && p[1] <= '9')) {
+        if (s >= end || *s != *p) return false;
+        ++s; ++p;
+    }
+    while (*p) {
+        if (!(p[0] == '%' && p[1] >= '1' && p[1] <= '9')) return false;
+        int d = p[1] - '0';
+        p += 2;
+        const char* lit = p;
+        while (*p && !(p[0] == '%' && p[1] >= '1' && p[1] <= '9')) ++p;
+        size_t llen = (size_t)(p - lit);
+        if (llen == 0) {
+            if (*p != '\0') return false; // adjacent placeholders intentionally unsupported
+            size_t rem = (size_t)(end - s);
+            if (rem > 300) return false;
+            if (setf[d]) { if (cap_lens[d] != rem || memcmp(caps[d], s, rem) != 0) return false; }
+            else { caps[d] = s; cap_lens[d] = rem; setf[d] = true; }
+            s += rem;
+        } else {
+            const char* f = s;
+            size_t rem = (size_t)(end - f);
+            while (rem >= llen && memcmp(f, lit, llen) != 0) { ++f; --rem; }
+            if (rem < llen) return false;
+            size_t clen = (size_t)(f - s);
+            if (clen > 300) return false;
+            if (setf[d]) { if (cap_lens[d] != clen || memcmp(caps[d], s, clen) != 0) return false; }
+            else { caps[d] = s; cap_lens[d] = clen; setf[d] = true; }
+            s = f + llen;
+        }
+    }
+    return s == end;
+}
+
+static const char* match_dynamic_templates(const char* src, char* out_buf, size_t out_cap) {
+    if (!src || !out_buf || out_cap < 64) return nullptr;
+    size_t sl = strlen(src);
+    if (sl < 20 || sl > 600) return nullptr;
+    for (int i = 0; i < kPatternCount; ++i) {
+        const PatternEntry& pe = kPatternEntries[i];
+        if (pe.lit0_len > 0) {
+            if ((size_t)pe.lit0_len > sl) continue;
+            if (memcmp(src, pe.lit0, (size_t)pe.lit0_len) != 0) continue;
+        }
+        const char* caps[10] = {0};
+        size_t cap_lens[10] = {0};
+        if (!match_one_pattern(pe, src, sl, caps, cap_lens)) continue;
+        size_t o = 0;
+        const char* zp = pe.zh;
+        while (*zp) {
+            if (zp[0] == '%' && zp[1] >= '1' && zp[1] <= '9') {
+                int d = zp[1] - '0';
+                const char* cp = caps[d] ? caps[d] : "";
+                size_t cl = caps[d] ? cap_lens[d] : 0;
+                if (o + cl >= out_cap) return nullptr;
+                memcpy(out_buf + o, cp, cl);
+                o += cl;
+                zp += 2;
+            } else {
+                if (o + 1 >= out_cap) return nullptr;
+                out_buf[o++] = *zp++;
+            }
+        }
+        out_buf[o] = '\0';
+        return out_buf;
+    }
+    return nullptr;
+}
+
 static const char* translate_lookup(const char* src, char* out_buf, size_t out_cap) {
     if (!src) return nullptr;
     const uint8_t* base = (const uint8_t*)g_dict_base;
@@ -239,6 +329,27 @@ static const char* translate_lookup(const char* src, char* out_buf, size_t out_c
 
     const char* v = lookup_global(base, src, sl);
     if (v) return v;
+
+    // Whitespace-normalized lookup: trim leading/trailing spaces and collapse internal runs of spaces/newlines into one space.
+    if (sl < 1800) {
+        char norm[1800];
+        size_t ni = 0;
+        bool in_space = false;
+        for (size_t i = 0; i < sl; ++i) {
+            char c = src[i];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                if (ni > 0) in_space = true;
+            } else {
+                if (in_space) { if (ni < sizeof(norm) - 1) norm[ni++] = ' '; in_space = false; }
+                if (ni < sizeof(norm) - 1) norm[ni++] = c;
+            }
+        }
+        norm[ni] = '\0';
+        if (ni > 0 && (ni != sl || memcmp(norm, src, sl) != 0)) {
+            const char* nv = lookup_global(base, norm, ni);
+            if (nv) return nv;
+        }
+    }
 
     const char* amp = nullptr;
     bool has_amp = false;
@@ -278,6 +389,72 @@ static const char* translate_lookup(const char* src, char* out_buf, size_t out_c
                 }
                 return v2;
             }
+        }
+    }
+    if (sl > 4 && src[0] == 'E' && src[1] == 'D' && src[2] == 'E' && src[3] == 'M' && sl < 900) {
+        static const char* const tsrc[3] = { "EDEM Creator - ", "EDEM Analyst - ", "EDEM Simulator - " };
+        static const char* const tzh[3] = { "EDEM 前处理 - ", "EDEM 后处理 - ", "EDEM 求解器 - " };
+        for (int i = 0; i < 3; ++i) {
+            size_t pl = strlen(tsrc[i]);
+            if (sl > pl && memcmp(src, tsrc[i], pl) == 0) {
+                size_t zl = strlen(tzh[i]);
+                size_t rest = sl - pl;
+                if (zl + rest + 1 < out_cap) {
+                    memcpy(out_buf, tzh[i], zl);
+                    memcpy(out_buf + zl, src + pl, rest);
+                    out_buf[zl + rest] = '\0';
+                    return out_buf;
+                }
+            }
+        }
+    }
+    const char* pv = match_dynamic_templates(src, out_buf, out_cap);
+    if (pv) return pv;
+
+    // Display-only "Label: value" translation when prefix matches dict and value contains a digit (numeric readout).
+    if (sl < 1500 && strchr(src, ':')) {
+        size_t o = 0;
+        int matched = 0;
+        size_t pos = 0;
+        while (pos < sl) {
+            size_t le = pos;
+            while (le < sl && src[le] != '\n' && src[le] != '\r') ++le;
+            size_t line_len = le - pos;
+            const char* colon = line_len ? (const char*)memchr(src + pos, ':', line_len) : nullptr;
+            bool used = false;
+            if (colon && line_len > 3) {
+                size_t lab_end = (size_t)(colon - (src + pos));
+                while (lab_end > 0 && src[pos + lab_end - 1] == ' ') --lab_end;
+                size_t tail_off = pos + (size_t)(colon - (src + pos));
+                size_t tail_len = line_len - (tail_off - pos);
+                bool has_digit = false;
+                for (size_t k = 1; k < tail_len; ++k) {
+                    char vc = src[tail_off + k];
+                    if (vc >= '0' && vc <= '9') { has_digit = true; break; }
+                }
+                if (has_digit && lab_end >= 2 && lab_end <= 60) {
+                    const char* lv = lookup_global(base, src + pos, lab_end);
+                    if (lv) {
+                        size_t vlen = strlen(lv);
+                        if (o + vlen + tail_len + 2 < out_cap) {
+                            memcpy(out_buf + o, lv, vlen); o += vlen;
+                            memcpy(out_buf + o, src + tail_off, tail_len); o += tail_len;
+                            used = true; matched++;
+                        }
+                    }
+                }
+            }
+            if (!used) {
+                if (o + line_len + 2 < out_cap) { memcpy(out_buf + o, src + pos, line_len); o += line_len; }
+            }
+            if (le < sl && src[le] == '\r') le++;
+            if (le < sl && src[le] == '\n') le++;
+            if (le < sl && o + 1 < out_cap) out_buf[o++] = '\n';
+            pos = le;
+        }
+        if (matched > 0 && o < out_cap) {
+            out_buf[o] = '\0';
+            return out_buf;
         }
     }
     return nullptr;
@@ -522,8 +699,8 @@ static Set3Fn g_set3_hooks[16] = {
     set3_hook_8, set3_hook_9, set3_hook_10, set3_hook_11, set3_hook_12, set3_hook_13, set3_hook_14, set3_hook_15
 };
 
-static void* g_orig_ex[32] = {0};
-static void* g_extra_hooks[32] = {0};
+static void* g_orig_ex[64] = {0};
+static void* g_extra_hooks[64] = {0};
 
 using CtorQS_P_P_Fn = void* (MSABI*)(void* self, const void* qs, void* p, uint32_t f);
 using CtorQS_P_P2_Fn = void* (MSABI*)(void* self, const void* qs, void* p);
@@ -623,6 +800,8 @@ static int MSABI __attribute__((noinline)) ex10_addtab_w_icon_qs(void* self, voi
     if (hit) { InterlockedIncrement(&g_set_hits); p_qs_dtor(tmp); }
     return r;
 }
+static void translate_mb_buttons(void* box);
+
 static void* MSABI __attribute__((noinline)) ex11_msgbox_ctor(void* self, int icon, const void* tq, const void* sq, uint32_t btns, void* parent, uint32_t flags) {
     alignas(16) unsigned char tmp1[64];
     alignas(16) unsigned char tmp2[64];
@@ -630,8 +809,360 @@ static void* MSABI __attribute__((noinline)) ex11_msgbox_ctor(void* self, int ic
     bool h1 = build_tmp_qs(tq, tmp1, nullptr, 0);
     bool h2 = build_tmp_qs(sq, tmp2, nullptr, 0);
     void* r = ((MsgBoxCtorFn)g_orig_ex[11])(self, icon, h1 ? (const void*)tmp1 : tq, h2 ? (const void*)tmp2 : sq, btns, parent, flags);
+    translate_mb_buttons(self);
     if (h1) { p_qs_dtor(tmp1); InterlockedIncrement(&g_set_hits); }
     if (h2) { p_qs_dtor(tmp2); InterlockedIncrement(&g_set_hits); }
+    return r;
+}
+
+static bool build_tmp_qs_safe_cell(const void* qs, void* tmp_out) {
+    if (!(g_channels & 8)) return false;
+    if (!qs || !p_qs_size || !p_qs_utf16 || !p_qs_fromutf8_str || !p_qs_dtor) return false;
+    long long ulen = p_qs_size(qs);
+    if (ulen < 2 || ulen > 2000) return false;
+    const unsigned short* u16 = p_qs_utf16(qs);
+    if (!u16) return false;
+    char buf[8192];
+    int n = WideCharToMultiByte(CP_UTF8, 0, (LPCWSTR)u16, (int)ulen, buf, (int)sizeof(buf) - 1, nullptr, nullptr);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    char out_buf[16384];
+    const char* zh = lookup_safe_table((const uint8_t*)g_dict_base, buf, (size_t)n);
+    if (!zh) zh = match_dynamic_templates(buf, out_buf, sizeof(out_buf));
+    if (!zh) return false;
+    record_sample(buf, zh);
+    p_qs_fromutf8_str(tmp_out, zh, -1);
+    return true;
+}
+
+// Helpers resolved via GetProcAddress on Qt6Widgets.dll (real Qt functions, never our IAT hooks)
+using IntSelfFn = int (MSABI*)(void* self);
+using ItemByColFn = void* (MSABI*)(void* self, int col);
+using HeaderItemFn = void* (MSABI*)(void* self);
+using QsRetSelfFn = void* (MSABI*)(void* self, void* ret);
+using QsRetSelfIntFn = void* (MSABI*)(void* self, void* ret, int col);
+using BtnByStdFn = void* (MSABI*)(void* self, uint32_t sb);
+using MsgBoxFlagsFn = void (MSABI*)(void* self, uint32_t flags);
+using MsgBoxStatic5Fn = uint32_t (MSABI*)(void* parent, const void* t, const void* b, uint32_t a4, uint32_t a5);
+using MsgBoxAboutFn = void (MSABI*)(void* parent, const void* t, const void* b);
+using StatusBarMsgFn = void (MSABI*)(void* self, const void* qs, int timeout_ms);
+using ItemTextCtorFn = void* (MSABI*)(void* self, const void* qs, int type);
+
+static IntSelfFn p_qtable_colcount = nullptr, p_qtree_colcount = nullptr;
+static ItemByColFn p_qtable_hitem = nullptr;
+static HeaderItemFn p_qtree_headeritem = nullptr;
+static QsRetSelfFn p_twi_text = nullptr;
+static QsRetSelfIntFn p_twit_text_col = nullptr;
+static Set1Fn p_twi_settext_real = nullptr;
+static void (MSABI* p_twit_settext_col_real)(void*, int, const void*) = nullptr;
+static BtnByStdFn p_dbb_button = nullptr, p_mb_button = nullptr;
+static QsRetSelfFn p_abtn_text = nullptr;
+static Set1Fn p_abtn_settext_real = nullptr;
+
+static void translate_header_item_qtable(void* item) {
+    if (!item || !p_twi_text || !p_twi_settext_real || !p_qs_dtor || !p_qs_size || !p_qs_utf16 || !p_qs_fromutf8_str) return;
+    alignas(16) unsigned char ibuf[64];
+    memset(ibuf, 0, sizeof(ibuf));
+    p_twi_text(item, ibuf);
+    long long ulen = p_qs_size(ibuf);
+    if (ulen >= 1 && ulen < 400) {
+        const unsigned short* u16 = p_qs_utf16(ibuf);
+        char buf[2048];
+        int n = u16 ? WideCharToMultiByte(CP_UTF8, 0, (LPCWSTR)u16, (int)ulen, buf, (int)sizeof(buf) - 1, nullptr, nullptr) : 0;
+        if (n > 0) {
+            buf[n] = '\0';
+            char outb[16384];
+            const char* zh = translate_lookup(buf, outb, sizeof(outb));
+            if (zh) {
+                alignas(16) unsigned char tmp[64];
+                p_qs_fromutf8_str(tmp, zh, -1);
+                p_twi_settext_real(item, tmp);
+                p_qs_dtor(tmp);
+                InterlockedIncrement(&g_set_hits);
+            }
+        }
+    }
+    p_qs_dtor(ibuf);
+}
+
+static void translate_header_item_qtree(void* item, int col) {
+    if (!item || !p_twit_text_col || !p_twit_settext_col_real || !p_qs_dtor || !p_qs_size || !p_qs_utf16 || !p_qs_fromutf8_str) return;
+    alignas(16) unsigned char ibuf[64];
+    memset(ibuf, 0, sizeof(ibuf));
+    p_twit_text_col(item, ibuf, col);
+    long long ulen = p_qs_size(ibuf);
+    if (ulen >= 1 && ulen < 400) {
+        const unsigned short* u16 = p_qs_utf16(ibuf);
+        char buf[2048];
+        int n = u16 ? WideCharToMultiByte(CP_UTF8, 0, (LPCWSTR)u16, (int)ulen, buf, (int)sizeof(buf) - 1, nullptr, nullptr) : 0;
+        if (n > 0) {
+            buf[n] = '\0';
+            char outb[16384];
+            const char* zh = translate_lookup(buf, outb, sizeof(outb));
+            if (zh) {
+                alignas(16) unsigned char tmp[64];
+                p_qs_fromutf8_str(tmp, zh, -1);
+                p_twit_settext_col_real(item, col, tmp);
+                p_qs_dtor(tmp);
+                InterlockedIncrement(&g_set_hits);
+            }
+        }
+    }
+    p_qs_dtor(ibuf);
+}
+
+static void set_button_text_if_needed(void* btn, const char* zh_utf8) {
+    if (!btn || !p_abtn_text || !p_abtn_settext_real || !p_qs_dtor || !p_qs_size || !p_qs_utf16 || !p_qs_fromutf8_str) return;
+    alignas(16) unsigned char ibuf[64];
+    memset(ibuf, 0, sizeof(ibuf));
+    p_abtn_text(btn, ibuf);
+    long long ulen = p_qs_size(ibuf);
+    if (ulen >= 1 && ulen < 80) {
+        const unsigned short* u16 = p_qs_utf16(ibuf);
+        char cur[256];
+        int n = u16 ? WideCharToMultiByte(CP_UTF8, 0, (LPCWSTR)u16, (int)ulen, cur, (int)sizeof(cur) - 1, nullptr, nullptr) : 0;
+        if (n >= 0) {
+            cur[n] = '\0';
+            if (strcmp(cur, zh_utf8) != 0) {
+                alignas(16) unsigned char tmp[64];
+                p_qs_fromutf8_str(tmp, zh_utf8, -1);
+                p_abtn_settext_real(btn, tmp);
+                p_qs_dtor(tmp);
+            }
+        }
+    }
+    p_qs_dtor(ibuf);
+}
+
+static const uint32_t kStdButtonIds[] = {
+    0x00000400u, 0x00000800u, 0x00001000u, 0x00002000u,
+    0x00004000u, 0x00008000u, 0x00010000u, 0x00020000u,
+    0x00040000u, 0x00080000u, 0x00100000u, 0x00200000u,
+    0x00400000u, 0x00800000u, 0x01000000u, 0x02000000u,
+    0x04000000u, 0x08000000u
+};
+static const char* const kStdButtonZh[] = {
+    "确定", "保存", "全部保存", "打开",
+    "是", "全部是", "否", "全部否",
+    "中止", "重试", "忽略", "关闭",
+    "取消", "不保存", "帮助", "应用",
+    "重置", "恢复默认值"
+};
+
+static void translate_dbb_buttons(void* box) {
+    if (!(g_channels & 2) || !box || !p_dbb_button) return;
+    for (int i = 0; i < 18; ++i) {
+        void* b = p_dbb_button(box, kStdButtonIds[i]);
+        if (b) set_button_text_if_needed(b, kStdButtonZh[i]);
+    }
+}
+
+static void translate_mb_buttons(void* box) {
+    if (!(g_channels & 2) || !box || !p_mb_button) return;
+    for (int i = 0; i < 18; ++i) {
+        void* b = p_mb_button(box, kStdButtonIds[i]);
+        if (b) set_button_text_if_needed(b, kStdButtonZh[i]);
+    }
+}
+
+// --- New HK_EXTRA handlers (slots 12..26) ---
+static void* MSABI __attribute__((noinline)) ex12_ctor_menu(void* self, const void* qs, void* p) {
+    alignas(16) unsigned char tmp[64];
+    InterlockedIncrement(&g_set_calls);
+    bool hit = build_tmp_qs(qs, tmp, nullptr, 0);
+    void* r = hit ? ((CtorQS_P_P2_Fn)g_orig_ex[12])(self, tmp, p) : ((CtorQS_P_P2_Fn)g_orig_ex[12])(self, qs, p);
+    if (hit) { InterlockedIncrement(&g_set_hits); p_qs_dtor(tmp); }
+    return r;
+}
+
+static void MSABI __attribute__((noinline)) ex13_statusbar_msg(void* self, const void* qs, int timeout_ms) {
+    alignas(16) unsigned char tmp[64];
+    bool hit = build_tmp_qs(qs, tmp, nullptr, 0);
+    if (hit) { ((StatusBarMsgFn)g_orig_ex[13])(self, tmp, timeout_ms); p_qs_dtor(tmp); InterlockedIncrement(&g_set_hits); }
+    else ((StatusBarMsgFn)g_orig_ex[13])(self, qs, timeout_ms);
+}
+
+static void MSABI __attribute__((noinline)) ex14_twi_settext(void* self, const void* qs) {
+    alignas(16) unsigned char tmp[64];
+    if (build_tmp_qs_safe_cell(qs, tmp)) {
+        ((Set1Fn)g_orig_ex[14])(self, tmp);
+        p_qs_dtor(tmp);
+        InterlockedIncrement(&g_set_hits);
+    } else {
+        ((Set1Fn)g_orig_ex[14])(self, qs);
+    }
+}
+
+static void* MSABI __attribute__((noinline)) ex15_twi_ctor(void* self, const void* qs, int type) {
+    alignas(16) unsigned char tmp[64];
+    if (build_tmp_qs_safe_cell(qs, tmp)) {
+        void* r = ((ItemTextCtorFn)g_orig_ex[15])(self, tmp, type);
+        p_qs_dtor(tmp);
+        InterlockedIncrement(&g_set_hits);
+        return r;
+    }
+    return ((ItemTextCtorFn)g_orig_ex[15])(self, qs, type);
+}
+
+static void MSABI __attribute__((noinline)) ex16_qtable_hlabels(void* self, const void* list) {
+    ((void (MSABI*)(void*, const void*))g_orig_ex[16])(self, list);
+    if (!(g_channels & 2) || !p_qtable_colcount || !p_qtable_hitem) return;
+    int n = p_qtable_colcount(self);
+    if (n < 1 || n > 500) return;
+    for (int i = 0; i < n; ++i) {
+        void* it = p_qtable_hitem(self, i);
+        if (it) translate_header_item_qtable(it);
+    }
+}
+
+static void MSABI __attribute__((noinline)) ex17_qtree_hlabels(void* self, const void* list) {
+    ((void (MSABI*)(void*, const void*))g_orig_ex[17])(self, list);
+    if (!(g_channels & 2) || !p_qtree_colcount || !p_qtree_headeritem) return;
+    void* it = p_qtree_headeritem(self);
+    if (!it) return;
+    int n = p_qtree_colcount(self);
+    if (n < 1 || n > 200) return;
+    for (int i = 0; i < n; ++i) translate_header_item_qtree(it, i);
+}
+
+static void MSABI __attribute__((noinline)) ex18_dbb_setstd(void* self, uint32_t flags) {
+    ((MsgBoxFlagsFn)g_orig_ex[18])(self, flags);
+    translate_dbb_buttons(self);
+}
+
+static void MSABI __attribute__((noinline)) ex19_mb_setstd(void* self, uint32_t flags) {
+    ((MsgBoxFlagsFn)g_orig_ex[19])(self, flags);
+    translate_mb_buttons(self);
+}
+
+static void* MSABI __attribute__((noinline)) ex20_dbb_ctor_p(void* self, void* p) {
+    void* r = ((QS_Only_Fn)g_orig_ex[20])(self, p);
+    translate_dbb_buttons(self);
+    return r;
+}
+
+static void* MSABI __attribute__((noinline)) ex21_mb_ctor_p(void* self, void* p) {
+    void* r = ((QS_Only_Fn)g_orig_ex[21])(self, p);
+    translate_mb_buttons(self);
+    return r;
+}
+
+static uint32_t MSABI __attribute__((noinline)) mb_static5_common(int slot, void* parent, const void* tq, const void* bq, uint32_t a4, uint32_t a5) {
+    alignas(16) unsigned char tmp1[64], tmp2[64];
+    bool h1 = build_tmp_qs(tq, tmp1, nullptr, 0);
+    bool h2 = build_tmp_qs(bq, tmp2, nullptr, 0);
+    uint32_t r = ((MsgBoxStatic5Fn)g_orig_ex[slot])(parent, h1 ? (const void*)tmp1 : tq, h2 ? (const void*)tmp2 : bq, a4, a5);
+    if (h1) p_qs_dtor(tmp1);
+    if (h2) p_qs_dtor(tmp2);
+    if (h1 || h2) InterlockedIncrement(&g_set_hits);
+    return r;
+}
+static uint32_t MSABI __attribute__((noinline)) ex22_mb_warning(void* p, const void* t, const void* b, uint32_t a, uint32_t d) { return mb_static5_common(22, p, t, b, a, d); }
+static uint32_t MSABI __attribute__((noinline)) ex23_mb_critical(void* p, const void* t, const void* b, uint32_t a, uint32_t d) { return mb_static5_common(23, p, t, b, a, d); }
+static uint32_t MSABI __attribute__((noinline)) ex24_mb_info(void* p, const void* t, const void* b, uint32_t a, uint32_t d) { return mb_static5_common(24, p, t, b, a, d); }
+static uint32_t MSABI __attribute__((noinline)) ex25_mb_question(void* p, const void* t, const void* b, uint32_t a, uint32_t d) { return mb_static5_common(25, p, t, b, a, d); }
+static uint32_t MSABI __attribute__((noinline)) ex26_mb_info2(void* p, const void* t, const void* b, uint32_t a, uint32_t d) { return mb_static5_common(26, p, t, b, a, d); }
+static uint32_t MSABI __attribute__((noinline)) ex27_mb_question2(void* p, const void* t, const void* b, uint32_t a, uint32_t d) { return mb_static5_common(27, p, t, b, a, d); }
+
+static void MSABI __attribute__((noinline)) ex28_mb_about(void* parent, const void* tq, const void* bq) {
+    alignas(16) unsigned char tmp1[64], tmp2[64];
+    bool h1 = build_tmp_qs(tq, tmp1, nullptr, 0);
+    bool h2 = build_tmp_qs(bq, tmp2, nullptr, 0);
+    ((MsgBoxAboutFn)g_orig_ex[28])(parent, h1 ? (const void*)tmp1 : tq, h2 ? (const void*)tmp2 : bq);
+    if (h1) p_qs_dtor(tmp1);
+    if (h2) p_qs_dtor(tmp2);
+}
+
+using ItemSLCtorFn = void* (MSABI*)(void* self, void* parent, const void* slist, int type);
+using ItemQSCtorFn = void* (MSABI*)(void* self, const void* qs, void* parent, int type);
+static QsRetSelfFn p_li_text = nullptr;
+static Set1Fn p_li_settext_real = nullptr;
+
+static void translate_treeitem_cols_safe(void* item) {
+    if (!item || !(g_channels & 8)) return;
+    if (!p_twit_text_col || !p_twit_settext_col_real || !p_qs_dtor || !p_qs_size || !p_qs_utf16 || !p_qs_fromutf8_str) return;
+    for (int col = 0; col < 4; ++col) {
+        alignas(16) unsigned char ibuf[64];
+        memset(ibuf, 0, sizeof(ibuf));
+        p_twit_text_col(item, ibuf, col);
+        long long ulen = p_qs_size(ibuf);
+        if (ulen >= 2 && ulen < 200) {
+            const unsigned short* u16 = p_qs_utf16(ibuf);
+            char buf[1024];
+            int n = u16 ? WideCharToMultiByte(CP_UTF8, 0, (LPCWSTR)u16, (int)ulen, buf, (int)sizeof(buf) - 1, nullptr, nullptr) : 0;
+            if (n > 0) {
+                buf[n] = '\0';
+                char outb[8192];
+                const char* zh = lookup_safe_table((const uint8_t*)g_dict_base, buf, (size_t)n);
+                if (!zh) zh = match_dynamic_templates(buf, outb, sizeof(outb));
+                if (zh) {
+                    alignas(16) unsigned char tmp[64];
+                    p_qs_fromutf8_str(tmp, zh, -1);
+                    p_twit_settext_col_real(item, col, tmp);
+                    p_qs_dtor(tmp);
+                    InterlockedIncrement(&g_set_hits);
+                }
+            }
+        }
+        p_qs_dtor(ibuf);
+    }
+}
+
+static void translate_listitem_safe(void* item) {
+    if (!item || !(g_channels & 8) || !p_li_text || !p_li_settext_real) return;
+    alignas(16) unsigned char ibuf[64];
+    memset(ibuf, 0, sizeof(ibuf));
+    p_li_text(item, ibuf);
+    long long ulen = p_qs_size(ibuf);
+    if (ulen >= 2 && ulen < 200) {
+        const unsigned short* u16 = p_qs_utf16(ibuf);
+        char buf[1024];
+        int n = u16 ? WideCharToMultiByte(CP_UTF8, 0, (LPCWSTR)u16, (int)ulen, buf, (int)sizeof(buf) - 1, nullptr, nullptr) : 0;
+        if (n > 0) {
+            buf[n] = '\0';
+            char outb[8192];
+            const char* zh = lookup_safe_table((const uint8_t*)g_dict_base, buf, (size_t)n);
+            if (!zh) zh = match_dynamic_templates(buf, outb, sizeof(outb));
+            if (zh) {
+                alignas(16) unsigned char tmp[64];
+                p_qs_fromutf8_str(tmp, zh, -1);
+                p_li_settext_real(item, tmp);
+                p_qs_dtor(tmp);
+                InterlockedIncrement(&g_set_hits);
+            }
+        }
+    }
+    p_qs_dtor(ibuf);
+}
+
+static void* MSABI __attribute__((noinline)) ex29_qtreeitem_sl1(void* self, void* parent, const void* sl, int type) {
+    void* r = ((ItemSLCtorFn)g_orig_ex[29])(self, parent, sl, type);
+    translate_treeitem_cols_safe(self);
+    return r;
+}
+static void* MSABI __attribute__((noinline)) ex30_qtreeitem_sl2(void* self, void* parent, const void* sl, int type) {
+    void* r = ((ItemSLCtorFn)g_orig_ex[30])(self, parent, sl, type);
+    translate_treeitem_cols_safe(self);
+    return r;
+}
+static void* MSABI __attribute__((noinline)) ex31_qlistitem_qs(void* self, const void* qs, void* parent, int type) {
+    void* r = ((ItemQSCtorFn)g_orig_ex[31])(self, qs, parent, type);
+    translate_listitem_safe(self);
+    return r;
+}
+static void* MSABI __attribute__((noinline)) ex32_qlistitem_icon_qs(void* self, void* icon, const void* qs, void* parent, int type) {
+    using F = void* (MSABI*)(void*, void*, const void*, void*, int);
+    void* r = ((F)g_orig_ex[32])(self, icon, qs, parent, type);
+    translate_listitem_safe(self);
+    return r;
+}
+
+static void* MSABI __attribute__((noinline)) ex33_qdock_ctor(void* self, const void* qs, void* p, uint32_t f) {
+    alignas(16) unsigned char tmp[64];
+    InterlockedIncrement(&g_set_calls);
+    bool hit = build_tmp_qs(qs, tmp, nullptr, 0);
+    void* r = hit ? ((CtorQS_P_P_Fn)g_orig_ex[33])(self, tmp, p, f) : ((CtorQS_P_P_Fn)g_orig_ex[33])(self, qs, p, f);
+    if (hit) { InterlockedIncrement(&g_set_hits); p_qs_dtor(tmp); }
     return r;
 }
 
@@ -661,7 +1192,7 @@ static const HookSpec g_specs[] = {
     { nullptr, "?setText@QTreeWidgetItem@@QEAAXHAEBVQString@@@Z", HK_SET3, 0 },
     { nullptr, "?setToolTip@QTreeWidgetItem@@QEAAXHAEBVQString@@@Z", HK_SET3, 1 },
     { nullptr, "?setTabText@QTabWidget@@QEAAXHAEBVQString@@@Z", HK_SET3, 2 },
-    { nullptr, "?setItemText@QComboBox@@QEAAXHAEBVQString@@@Z", HK_SET3, 3 },
+    // QComboBox::setItemText deliberately NOT hooked: dropdown text can be read back via currentText() into settings
 
     { nullptr, "??0QLabel@@QEAA@AEBVQString@@PEAVQWidget@@V?$QFlags@W4WindowType@Qt@@@@@Z", HK_EXTRA, 0 },
     { nullptr, "??0QPushButton@@QEAA@AEBVQString@@PEAVQWidget@@@Z", HK_EXTRA, 1 },
@@ -675,6 +1206,35 @@ static const HookSpec g_specs[] = {
     { nullptr, "?addTab@QTabWidget@@QEAAHPEAVQWidget@@AEBVQString@@@Z", HK_EXTRA, 9 },
     { nullptr, "?addTab@QTabWidget@@QEAAHPEAVQWidget@@AEBVQIcon@@AEBVQString@@@Z", HK_EXTRA, 10 },
     { nullptr, "??0QMessageBox@@QEAA@W4Icon@0@AEBVQString@@1V?$QFlags@W4StandardButton@QMessageBox@@@@PEAVQWidget@@V?$QFlags@W4WindowType@Qt@@@@@Z", HK_EXTRA, 11 },
+
+    { nullptr, "?setPlaceholderText@QLineEdit@@QEAAXAEBVQString@@@Z", HK_SET1, 13 },
+    { nullptr, "?setDetailedText@QMessageBox@@QEAAXAEBVQString@@@Z", HK_SET1, 14 },
+    { nullptr, "?setStatusTip@QWidget@@QEAAXAEBVQString@@@Z", HK_SET1, 15 },
+    { nullptr, "?setWhatsThis@QWidget@@QEAAXAEBVQString@@@Z", HK_SET1, 16 },
+    { nullptr, "?setFormat@QProgressBar@@QEAAXAEBVQString@@@Z", HK_SET1, 17 },
+
+    { nullptr, "??0QMenu@@QEAA@AEBVQString@@PEAVQWidget@@@Z", HK_EXTRA, 12 },
+    { nullptr, "?showMessage@QStatusBar@@QEAAXAEBVQString@@H@Z", HK_EXTRA, 13 },
+    { nullptr, "?setText@QTableWidgetItem@@QEAAXAEBVQString@@@Z", HK_EXTRA, 14 },
+    { nullptr, "??0QTableWidgetItem@@QEAA@AEBVQString@@H@Z", HK_EXTRA, 15 },
+    { nullptr, "?setHorizontalHeaderLabels@QTableWidget@@QEAAXAEBV?$QList@VQString@@@@@Z", HK_EXTRA, 16 },
+    { nullptr, "?setHeaderLabels@QTreeWidget@@QEAAXAEBV?$QList@VQString@@@@@Z", HK_EXTRA, 17 },
+    { nullptr, "?setStandardButtons@QDialogButtonBox@@QEAAXV?$QFlags@W4StandardButton@QDialogButtonBox@@@@@Z", HK_EXTRA, 18 },
+    { nullptr, "?setStandardButtons@QMessageBox@@QEAAXV?$QFlags@W4StandardButton@QMessageBox@@@@@Z", HK_EXTRA, 19 },
+    { nullptr, "??0QDialogButtonBox@@QEAA@PEAVQWidget@@@Z", HK_EXTRA, 20 },
+    { nullptr, "??0QMessageBox@@QEAA@PEAVQWidget@@@Z", HK_EXTRA, 21 },
+    { nullptr, "?warning@QMessageBox@@SA?AW4StandardButton@1@PEAVQWidget@@AEBVQString@@1V?$QFlags@W4StandardButton@QMessageBox@@@@W421@@Z", HK_EXTRA, 22 },
+    { nullptr, "?critical@QMessageBox@@SA?AW4StandardButton@1@PEAVQWidget@@AEBVQString@@1V?$QFlags@W4StandardButton@QMessageBox@@@@W421@@Z", HK_EXTRA, 23 },
+    { nullptr, "?information@QMessageBox@@SA?AW4StandardButton@1@PEAVQWidget@@AEBVQString@@1V?$QFlags@W4StandardButton@QMessageBox@@@@W421@@Z", HK_EXTRA, 24 },
+    { nullptr, "?question@QMessageBox@@SA?AW4StandardButton@1@PEAVQWidget@@AEBVQString@@1V?$QFlags@W4StandardButton@QMessageBox@@@@W421@@Z", HK_EXTRA, 25 },
+    { nullptr, "?information@QMessageBox@@SA?AW4StandardButton@1@PEAVQWidget@@AEBVQString@@1W421@2@Z", HK_EXTRA, 26 },
+    { nullptr, "?question@QMessageBox@@SA?AW4StandardButton@1@PEAVQWidget@@AEBVQString@@1W4StandardButton@1@2@Z", HK_EXTRA, 27 },
+    { nullptr, "?about@QMessageBox@@SAXPEAVQWidget@@AEBVQString@@1@Z", HK_EXTRA, 28 },
+    { nullptr, "??0QTreeWidgetItem@@QEAA@PEAVQTreeWidget@@AEBV?$QList@VQString@@@@H@Z", HK_EXTRA, 29 },
+    { nullptr, "??0QTreeWidgetItem@@QEAA@PEAV0@AEBV?$QList@VQString@@@@H@Z", HK_EXTRA, 30 },
+    { nullptr, "??0QListWidgetItem@@QEAA@AEBVQString@@PEAVQListWidget@@H@Z", HK_EXTRA, 31 },
+    { nullptr, "??0QListWidgetItem@@QEAA@AEBVQIcon@@AEBVQString@@PEAVQListWidget@@H@Z", HK_EXTRA, 32 },
+    { nullptr, "??0QDockWidget@@QEAA@AEBVQString@@PEAVQWidget@@V?$QFlags@W4WindowType@Qt@@@@@Z", HK_EXTRA, 33 },
 };
 
 static void init_extra_hooks() {
@@ -690,6 +1250,28 @@ static void init_extra_hooks() {
     g_extra_hooks[9] = (void*)ex9_addtab_w_qs;
     g_extra_hooks[10] = (void*)ex10_addtab_w_icon_qs;
     g_extra_hooks[11] = (void*)ex11_msgbox_ctor;
+    g_extra_hooks[12] = (void*)ex12_ctor_menu;
+    g_extra_hooks[13] = (void*)ex13_statusbar_msg;
+    g_extra_hooks[14] = (void*)ex14_twi_settext;
+    g_extra_hooks[15] = (void*)ex15_twi_ctor;
+    g_extra_hooks[16] = (void*)ex16_qtable_hlabels;
+    g_extra_hooks[17] = (void*)ex17_qtree_hlabels;
+    g_extra_hooks[18] = (void*)ex18_dbb_setstd;
+    g_extra_hooks[19] = (void*)ex19_mb_setstd;
+    g_extra_hooks[20] = (void*)ex20_dbb_ctor_p;
+    g_extra_hooks[21] = (void*)ex21_mb_ctor_p;
+    g_extra_hooks[22] = (void*)ex22_mb_warning;
+    g_extra_hooks[23] = (void*)ex23_mb_critical;
+    g_extra_hooks[24] = (void*)ex24_mb_info;
+    g_extra_hooks[25] = (void*)ex25_mb_question;
+    g_extra_hooks[26] = (void*)ex26_mb_info2;
+    g_extra_hooks[27] = (void*)ex27_mb_question2;
+    g_extra_hooks[28] = (void*)ex28_mb_about;
+    g_extra_hooks[29] = (void*)ex29_qtreeitem_sl1;
+    g_extra_hooks[30] = (void*)ex30_qtreeitem_sl2;
+    g_extra_hooks[31] = (void*)ex31_qlistitem_qs;
+    g_extra_hooks[32] = (void*)ex32_qlistitem_icon_qs;
+    g_extra_hooks[33] = (void*)ex33_qdock_ctor;
 }
 
 static int find_spec_for_import(const char* dll_name, const char* sym_name) {
@@ -981,6 +1563,23 @@ static DWORD WINAPI InitWorker(LPVOID) {
         if (p_qs_fromutf8_str && p_qs_utf16 && p_qs_size && p_qs_dtor && p_tr_ctor && p_tr_load_mem && p_install_tr) {
             InterlockedExchange(&g_qt_ptrs_ok, 1);
         }
+    }
+
+    if (hWidgets) {
+        p_qtable_colcount = (IntSelfFn)GetProcAddress(hWidgets, "?columnCount@QTableWidget@@QEBAHXZ");
+        p_qtree_colcount = (IntSelfFn)GetProcAddress(hWidgets, "?columnCount@QTreeWidget@@QEBAHXZ");
+        p_qtable_hitem = (ItemByColFn)GetProcAddress(hWidgets, "?horizontalHeaderItem@QTableWidget@@QEBAPEAVQTableWidgetItem@@H@Z");
+        p_qtree_headeritem = (HeaderItemFn)GetProcAddress(hWidgets, "?headerItem@QTreeWidget@@QEBAPEAVQTreeWidgetItem@@XZ");
+        p_twi_text = (QsRetSelfFn)GetProcAddress(hWidgets, "?text@QTableWidgetItem@@QEBA?AVQString@@XZ");
+        p_twit_text_col = (QsRetSelfIntFn)GetProcAddress(hWidgets, "?text@QTreeWidgetItem@@QEBA?AVQString@@H@Z");
+        p_twi_settext_real = (Set1Fn)GetProcAddress(hWidgets, "?setText@QTableWidgetItem@@QEAAXAEBVQString@@@Z");
+        p_twit_settext_col_real = (void (MSABI*)(void*, int, const void*))GetProcAddress(hWidgets, "?setText@QTreeWidgetItem@@QEAAXHAEBVQString@@@Z");
+        p_dbb_button = (BtnByStdFn)GetProcAddress(hWidgets, "?button@QDialogButtonBox@@QEBAPEAVQPushButton@@W4StandardButton@1@@Z");
+        p_mb_button = (BtnByStdFn)GetProcAddress(hWidgets, "?button@QMessageBox@@QEBAPEAVQAbstractButton@@W4StandardButton@1@@Z");
+        p_abtn_text = (QsRetSelfFn)GetProcAddress(hWidgets, "?text@QAbstractButton@@QEBA?AVQString@@XZ");
+        p_abtn_settext_real = (Set1Fn)GetProcAddress(hWidgets, "?setText@QAbstractButton@@QEAAXAEBVQString@@@Z");
+        p_li_text = (QsRetSelfFn)GetProcAddress(hWidgets, "?text@QListWidgetItem@@QEBA?AVQString@@XZ");
+        p_li_settext_real = (Set1Fn)GetProcAddress(hWidgets, "?setText@QListWidgetItem@@QEAAXAEBVQString@@@Z");
     }
 
     HMODULE hMain = GetModuleHandleW(nullptr);

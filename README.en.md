@@ -12,6 +12,12 @@ A runtime, non-invasive Chinese UI localization pack for **Altair EDEM 2026 (ver
 ![Simulator](screenshots/simulator.png)
 ![Analyst](screenshots/analyst.png)
 
+## What's New in v1.1.0 (Expanded UI Coverage)
+
+- **Broader display-layer coverage**: table column headers (Title → 标题, Message → 消息), message dialog category titles (e.g. POSSIBLE DATA LOSS → 可能发生数据丢失) and **dynamic warning sentences with numbers and paths** (skeleton template matching; numbers and folder paths are preserved verbatim), standard dialog buttons (OK / Cancel / Yes / No / Close, etc.), status bar messages and progress bar text formats, input placeholder hints, dock panel titles (e.g. 前处理树, 求解器设置), numeric readout labels, and additional UI labels (~5,786 global + 2,806 contextual entries + 238 dynamic templates).
+- **Safety hardening (dropdown items stay English)**: QComboBox dropdown option text is intentionally **not** replaced, because some applications read currentText() back to persist configuration values (for example the Theme setting in the Windows registry).
+- **Regression verified after expansion**: the official Linear_spring example exports a .dfg configuration that is **byte-identical** (58,717 bytes, 0 differing lines) between English mode and Chinese mode launched via the desktop shortcut. All 46,435 files in the EDEM installation directory pass the SHA-256/size audit unchanged.
+
 ## Key Features
 
 - **Zero intrusion into the installation directory**: Everything lives in the pack's own folder. No proxy DLLs are placed in EDEM's `bin` folder, and no bytes of `edem.exe` or `Qt6*.dll` are patched. Verified via SHA-256 that all installation files are identical before and after runs.
@@ -47,11 +53,12 @@ An English quick-start guide (`README_EN.txt`) is also included inside the packa
 
 ### Scope & Known Limitations (Honest Boundaries)
 
-- **Translated**: Main menus and submenus (with shortcut hints), toolbar labels, field labels / group boxes / checkboxes in settings panels, window and dialog titles, tooltips, main parameter labels in the Options dialog, and standard buttons (OK / Cancel).
+- **Translated**: Main menus and submenus (with shortcut hints), toolbar labels, field labels / group boxes / checkboxes in settings panels, window and dock panel titles, table headers and safe warning/status cells, dynamic warning sentences, tooltips, main parameter labels in the Options dialog, and standard buttons (OK / Cancel / Yes / No).
 - **Intentionally kept in English for safety & stability**:
-  1. **Model tree item labels** (e.g. items in `Creator Tree` / `Analyst Tree`): These strings come directly from internal model object data. Keeping them untranslated prevents internal model names from being altered.
-  2. **OpenGL viewport HUD text** (top-left `Time: 0 s`): OpenGL bitmap fonts do not support Chinese glyphs and would render `???`.
-  3. Product names and physics model names (EDEM, Altair, Hertz-Mindlin, etc.), unit symbols (mm, Pa, etc.), axis letters X/Y/Z, API identifiers, and most body text of the embedded web-based Data Browser.
+  1. **Options dialog left-hand category tree and all dropdown list options** (Options categories are model/index-driven; dropdown strings can be read back into settings via currentText());
+  2. **Model tree item labels** (e.g. items in `Creator Tree` / `Analyst Tree`): These strings come directly from internal model object data. Keeping them untranslated prevents internal model names from being altered.
+  3. **OpenGL viewport HUD text** (top-left `Time: 0 s`): OpenGL bitmap fonts do not support Chinese glyphs and would render `???`.
+  4. Product names and physics model names (EDEM, Altair, Hertz-Mindlin, etc.), unit symbols (mm, Pa, etc.), axis letters X/Y/Z, API identifiers, and most body text of the embedded web-based Data Browser.
 - **License compliance**: This tool never touches licensing modules (such as `liblmx`) and performs no cracking, activation bypass, or license circumvention. Because it injects a DLL into a running process, some antivirus software may show a heuristic warning; the tool never disables or bypasses security software.
 
 ## Build from Source (One Command)

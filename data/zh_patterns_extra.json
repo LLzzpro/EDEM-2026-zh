@@ -1,0 +1,14 @@
+[
+  {
+    "src": "Time: %1 / %2 complete",
+    "zh": "时间: %1 / %2 完成"
+  },
+  {
+    "src": "%1 data file%2 exist%3 in folder \"%4\". %5 expected there to be %6 timestep data file%7.",
+    "zh": "文件夹 \"%4\" 中有 %1 个数据文件，%5 预期应有 %6 个时间步数据文件。"
+  },
+  {
+    "src": "%1 data file%2 exist%3 in folder \"%4\". EDEM expected there to be %6 timestep data file%7.",
+    "zh": "文件夹 \"%4\" 中有 %1 个数据文件，EDEM 预期应有 %6 个时间步数据文件。"
+  }
+]
